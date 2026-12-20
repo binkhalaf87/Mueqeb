@@ -2,6 +2,7 @@ import { logError } from "@/lib/log";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   IgnoredWebhookEvent,
+  RefundRejectedError,
   WebhookVerificationError,
   type CheckoutInput,
   type CheckoutSession,
@@ -384,6 +385,8 @@ export class PaymobGateway implements PaymentProvider {
    * استرداد كامل. بحسب Paymob: عملية اليوم نفسه قبل التسوية تُلغى (void)، وبعد التسوية تُسترد (refund).
    * نجرّب الاسترداد ثم الإلغاء برمز المصادقة (auth_token في الجسم + Bearer)، ثم بالمفتاح السري كاحتياط.
    * المعلّق أو المرفوض لا يُسجَّل كناجح: يُعاد لاحقاً من المُجدول.
+   * إذا ردّت كل المحاولات التي وصلت البوابة برفض نهائي (4xx غير المصادقة والمهلة وتجاوز الحد، مثل «المعاملة غير
+   * موجودة») يُرمى RefundRejectedError حتى يتوقف المُجدول عن إعادة المحاولة.
    */
   async refund(payment: {
     providerRef: string;
@@ -420,15 +423,21 @@ export class PaymobGateway implements PaymentProvider {
           }),
       },
     ];
+    let answered = 0;
+    let rejected = 0;
+    let errored = false;
+    let lastDetail = "";
     for (const attempt of attempts) {
       let result: { status: number; body: unknown } | null;
       try {
         result = await attempt.run();
       } catch (error) {
         logError(`paymob ${attempt.label}`, error);
+        errored = true;
         continue;
       }
       if (!result) continue;
+      answered += 1;
       const body = isObject(result.body) ? result.body : {};
       // تشخيص بلا أسرار: الحالة ورسالة Paymob المختصرة فقط
       console.info(
@@ -439,6 +448,15 @@ export class PaymobGateway implements PaymentProvider {
       if (result.status >= 200 && result.status < 300 && body.success === true && !body.pending) {
         return { refundRef: String(body.id ?? transactionId), raw: body };
       }
+      if (isPermanentRejection(result.status)) {
+        rejected += 1;
+        lastDetail = String(body.detail ?? body.message ?? body.data_message ?? "").slice(0, 120);
+      }
+    }
+    if (answered > 0 && rejected === answered && !errored) {
+      throw new RefundRejectedError(
+        `Paymob rejected the refund for tx ${transactionId}${lastDetail ? `: ${lastDetail}` : ""}`,
+      );
     }
     throw new Error("Paymob refund was not successful");
   }
@@ -455,6 +473,11 @@ export class PaymobGateway implements PaymentProvider {
     });
     return { status: res.status, body: await res.json().catch(() => null) };
   }
+}
+
+/** رد 4xx نهائي لا تغيّره إعادة المحاولة (عدا المصادقة والمهلة وتجاوز الحد) */
+function isPermanentRejection(status: number): boolean {
+  return status >= 400 && status < 500 && ![401, 403, 408, 409, 425, 429].includes(status);
 }
 
 /** مرجعنا في المعاملة (merchant_order_id أو special_reference) */

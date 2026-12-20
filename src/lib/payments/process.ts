@@ -2,7 +2,12 @@ import "server-only";
 import { serviceDb } from "@/lib/db/server";
 import type { Tables } from "@/lib/db/types";
 import { getPaymentProvider } from "./index";
-import { IgnoredWebhookEvent, WebhookVerificationError, type PaymentEvent } from "./types";
+import {
+  IgnoredWebhookEvent,
+  RefundRejectedError,
+  WebhookVerificationError,
+  type PaymentEvent,
+} from "./types";
 import { logError } from "@/lib/log";
 
 export type PaymentOutcome = "processed" | "duplicate" | "ignored" | "failed" | "refund_required";
@@ -213,15 +218,19 @@ export async function reconcileStalePayments(now = Date.now()) {
 /** آخر محاولة استرداد لكل دفعة زائدة (محاولة كل 30 دقيقة على الأكثر) */
 const lastRefundTry = new Map<string, number>();
 const REFUND_RETRY_MS = 30 * 60_000;
+/** بعدها تتوقف المحاولات وتُترك الدفعة للمراجعة اليدوية (6 محاولات ≈ 3 ساعات) */
+export const MAX_REFUND_ATTEMPTS = 6;
 
 /**
  * دفعات زائدة لم يُسترد مبلغها: دفعة مدفوعة لطلب سبقتها دفعة مدفوعة أخرى للطلب نفسه
- * (يحدث حين يدفع العميل أكثر من مرة). يُعاد استردادها من المُجدول حتى تنجح.
+ * (يحدث حين يدفع العميل أكثر من مرة). يُعاد استردادها من المُجدول حتى تنجح، إلا إذا رفضتها
+ * البوابة نهائياً أو بلغت MAX_REFUND_ATTEMPTS: عندها تُوقف (refund_stopped_at) وتحتاج مراجعة يدوية.
  */
 export async function refundExtraPayments(now = Date.now()) {
   const extras = await serviceDb().query<{ id: string }>(
     `select p.id from public.payments p
-     where p.status = 'paid' and p.created_at > now() - interval '30 days'
+     where p.status = 'paid' and p.refund_stopped_at is null
+       and p.created_at > now() - interval '30 days'
        and exists (
          select 1 from public.payments q
          where q.order_id = p.order_id and q.id <> p.id and q.status in ('paid', 'refunded')
@@ -237,8 +246,36 @@ export async function refundExtraPayments(now = Date.now()) {
       await refundPayment(id, { cancelRequest: false });
       refunded += 1;
     } catch (err) {
-      logError("extra payment refund (retry)", err);
+      await recordRefundFailure(id, err);
     }
   }
   return refunded;
+}
+
+/** يسجّل فشل محاولة استرداد، ويوقف المحاولات عند رفض نهائي أو بلوغ الحد الأقصى */
+async function recordRefundFailure(paymentId: string, err: unknown) {
+  const permanent = err instanceof RefundRejectedError;
+  const reason = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+  try {
+    const row = await serviceDb().maybeOne<{ refund_attempts: number; stopped: boolean }>(
+      `update public.payments
+       set refund_attempts = refund_attempts + 1,
+           refund_last_error = $2,
+           refund_stopped_at = case
+             when $3::boolean or refund_attempts + 1 >= $4 then now() else refund_stopped_at end
+       where id = $1
+       returning refund_attempts, refund_stopped_at is not null as stopped`,
+      [paymentId, reason, permanent, MAX_REFUND_ATTEMPTS],
+    );
+    if (row?.stopped) {
+      logError(
+        "extra payment refund stopped: needs manual review",
+        new Error(`payment ${paymentId} after ${row.refund_attempts} attempt(s): ${reason}`),
+      );
+      return;
+    }
+  } catch (dbErr) {
+    logError("extra payment refund (record failure)", dbErr);
+  }
+  logError("extra payment refund (retry)", err);
 }

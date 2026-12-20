@@ -37,6 +37,12 @@ export type RefundResult = { refundRef: string; raw: unknown };
 
 export class WebhookVerificationError extends Error {}
 
+/**
+ * رفض نهائي للاسترداد من البوابة (مثل: المعاملة غير موجودة لديها). إعادة المحاولة لن تغيّر النتيجة،
+ * فتتوقف المحاولات وتحتاج الدفعة مراجعة يدوية.
+ */
+export class RefundRejectedError extends Error {}
+
 /** حدث موثّق لكنه لا يخصنا أو لا يتطلب إجراءً (معلّق، أو من تطبيق آخر على الحساب نفسه) */
 export class IgnoredWebhookEvent extends Error {}
 

@@ -190,6 +190,9 @@ export type Database = {
           refunded_at: string | null;
           refunded_halalas: number;
           gateway_intention_id: string | null;
+          refund_attempts: number;
+          refund_last_error: string | null;
+          refund_stopped_at: string | null;
         };
       };
       profiles: {

@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { PaymobGateway, paymobHmac } from "@/lib/payments/paymob";
-import { IgnoredWebhookEvent, WebhookVerificationError } from "@/lib/payments/types";
+import {
+  IgnoredWebhookEvent,
+  RefundRejectedError,
+  WebhookVerificationError,
+} from "@/lib/payments/types";
 
 const config = {
   secretKey: "sau_sk_test_abc",
@@ -193,7 +197,37 @@ describe("PaymobGateway refund", () => {
       failing.refund({ providerRef: "mq_1", gatewayPaymentId: "1", amountHalalas: 1 }),
     ).rejects.toThrow();
   });
+
+  it("reports a permanent rejection when Paymob says the transaction does not exist", async () => {
+    const body = { detail: "Transaction ID does not exist in our system." };
+    const gateway = new PaymobGateway(config, respondWith(422, body));
+    const refund = gateway.refund({
+      providerRef: "mq_1",
+      gatewayPaymentId: "12843608",
+      amountHalalas: 2100,
+    });
+    await expect(refund).rejects.toBeInstanceOf(RefundRejectedError);
+    await expect(refund).rejects.toThrow(/does not exist/);
+  });
+
+  it("keeps transient failures retryable (rate limit, auth, server errors)", async () => {
+    for (const status of [401, 429, 500, 503]) {
+      const gateway = new PaymobGateway(config, respondWith(status, { detail: "try later" }));
+      const refund = gateway.refund({
+        providerRef: "mq_1",
+        gatewayPaymentId: "1",
+        amountHalalas: 1,
+      });
+      await expect(refund).rejects.toThrow("Paymob refund was not successful");
+      await expect(refund).rejects.not.toBeInstanceOf(RefundRejectedError);
+    }
+  });
 });
+
+/** fetch وهمي يرد دائماً بالحالة والجسم المعطيين */
+function respondWith(status: number, body: unknown) {
+  return (async () => Response.json(body, { status })) as unknown as typeof fetch;
+}
 
 describe("PaymobGateway fallback lookup (fetchPayment)", () => {
   const ref = "mq_abc123";

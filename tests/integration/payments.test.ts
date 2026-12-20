@@ -4,9 +4,9 @@
  */
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { calcOrderAmounts } from "@/lib/payments/amounts";
-import { GATEWAY_NAMES } from "@/lib/payments/types";
+import { GATEWAY_NAMES, RefundRejectedError } from "@/lib/payments/types";
 import { createTestUser, serviceClient, databaseAvailable, type Client } from "./helpers";
 
 const available = await databaseAvailable();
@@ -427,6 +427,71 @@ describe.skipIf(!available)("orders, payments & append-only ledger (local Postgr
       .eq("id", second.order.id)
       .single();
     expect(o!.payment_status).toBe("paid");
+  });
+
+  it("stops retrying an extra payment's refund when rejected or capped", async () => {
+    const { getPaymentProvider } = await import("@/lib/payments");
+    const { refundExtraPayments, MAX_REFUND_ATTEMPTS } = await import("@/lib/payments/process");
+    const provider = getPaymentProvider();
+
+    async function extraPayment() {
+      const { order } = await awardedOrder();
+      const a = await attempt(order.id, order.total_paid_halalas);
+      const b = await attempt(order.id, order.total_paid_halalas);
+      expect((await result(a.ref, order.total_paid_halalas)).data).toBe("processed");
+      expect((await result(b.ref, order.total_paid_halalas)).data).toBe("refund_required");
+      return b.paymentId;
+    }
+    async function refundState(paymentId: string) {
+      const { rows } = await db.query(
+        `select status, refund_attempts, refund_last_error, refund_stopped_at
+         from public.payments where id = $1`,
+        [paymentId],
+      );
+      return rows[0] as {
+        status: string;
+        refund_attempts: number;
+        refund_last_error: string | null;
+        refund_stopped_at: Date | null;
+      };
+    }
+
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const refund = vi.spyOn(provider, "refund");
+    const HOUR = 60 * 60_000;
+    let now = Date.now() + 24 * HOUR;
+    try {
+      // رفض نهائي من البوابة: محاولة واحدة ثم إيقاف
+      const rejected = await extraPayment();
+      refund.mockRejectedValue(new RefundRejectedError("Transaction ID does not exist"));
+      await refundExtraPayments(now);
+      let state = await refundState(rejected);
+      expect(state.status).toBe("paid");
+      expect(state.refund_attempts).toBe(1);
+      expect(state.refund_last_error).toContain("does not exist");
+      expect(state.refund_stopped_at).not.toBeNull();
+
+      const callsAfterStop = refund.mock.calls.length;
+      now += HOUR;
+      await refundExtraPayments(now);
+      expect(refund.mock.calls.length).toBe(callsAfterStop);
+      expect((await refundState(rejected)).refund_attempts).toBe(1);
+
+      // فشل مؤقت متكرر: يُعاد حتى الحد الأقصى ثم يتوقف
+      const flaky = await extraPayment();
+      refund.mockRejectedValue(new Error("Paymob refund was not successful"));
+      for (let i = 0; i < MAX_REFUND_ATTEMPTS + 2; i++) {
+        now += HOUR;
+        await refundExtraPayments(now);
+      }
+      state = await refundState(flaky);
+      expect(state.status).toBe("paid");
+      expect(state.refund_attempts).toBe(MAX_REFUND_ATTEMPTS);
+      expect(state.refund_stopped_at).not.toBeNull();
+    } finally {
+      refund.mockRestore();
+      quiet.mockRestore();
+    }
   });
 
   it("RLS: who can see orders, payments and the ledger", async () => {
